@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  VULKAN_SDK_VERSION: "1.3.296.0"
+  VULKAN_SDK_VERSION: "1.4.370.0"
   VCPKG_BASELINE: "44819aa2a6c10e56065e2b0330e7d6c89d1d2574"
 
 jobs:
@@ -57,11 +57,14 @@ jobs:
         if: runner.os == 'Windows' && steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
-          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          $installer = "$env:RUNNER_TEMP\vulkansdk-installer.exe"
+          $sdk = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
+          curl.exe -fsSL -o $installer $url
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", $sdk, "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Vulkan SDK installer exited with code $($proc.ExitCode)" }
           Remove-Item $installer -Force
+          if (-not (Test-Path "$sdk\Bin\glslc.exe")) { throw "glslc.exe not found in $sdk\Bin" }
 
       - name: Configure Vulkan SDK environment (Windows)
         if: runner.os == 'Windows'
