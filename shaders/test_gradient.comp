@@ -1,0 +1,26 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+} pc;
+
+layout(std430, set = 0, binding = 0) writeonly buffer OutputBuffer {
+    vec4 pixels[];
+};
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    float u = (float(gid.x) + 0.5) / float(pc.width);
+    float v = (float(gid.y) + 0.5) / float(pc.height);
+    uint checker = ((gid.x / 16u) + (gid.y / 16u)) & 1u;
+    float b = (checker == 0u) ? 0.25 : 0.75;
+
+    pixels[gid.y * pc.width + gid.x] = vec4(u, v, b, 1.0);
+}

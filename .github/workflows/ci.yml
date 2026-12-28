@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  VULKAN_SDK_VERSION: "1.3.296.0"
+  VCPKG_BASELINE: "44819aa2a6c10e56065e2b0330e7d6c89d1d2574"
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }} (${{ matrix.preset }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            preset: linux-debug
+            vcpkg_cache: ~/.cache/vcpkg/archives
+          - os: ubuntu-latest
+            preset: linux-release
+            vcpkg_cache: ~/.cache/vcpkg/archives
+          - os: windows-latest
+            preset: windows-debug
+            vcpkg_cache: ~/AppData/Local/vcpkg/archives
+          - os: windows-latest
+            preset: windows-release
+            vcpkg_cache: ~/AppData/Local/vcpkg/archives
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Vulkan & build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            glslc \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            vulkan-validationlayers
+
+      - name: Cache Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        id: cache-vulkan-sdk
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\${{ env.VULKAN_SDK_VERSION }}
+          key: vulkan-sdk-win-${{ env.VULKAN_SDK_VERSION }}
+
+      - name: Install Vulkan SDK (Windows)
+        if: runner.os == 'Windows' && steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait
+          Remove-Item $installer -Force
+
+      - name: Configure Vulkan SDK environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup MSVC x64 (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup vcpkg
+        shell: bash
+        run: |
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -d "$VCPKG_INSTALLATION_ROOT" ]; then
+            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
+          else
+            VCPKG_DIR="$RUNNER_TEMP/vcpkg"
+            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              "$VCPKG_DIR/bootstrap-vcpkg.bat" -disableMetrics
+            else
+              "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
+            fi
+          fi
+          if ! git -C "$VCPKG_DIR" cat-file -e "${VCPKG_BASELINE}^{commit}" 2>/dev/null; then
+            git -C "$VCPKG_DIR" fetch origin master
+            if ! git -C "$VCPKG_DIR" cat-file -e "${VCPKG_BASELINE}^{commit}" 2>/dev/null; then
+              git -C "$VCPKG_DIR" fetch --unshallow origin || true
+            fi
+          fi
+          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.vcpkg_cache }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.preset }}-
+            vcpkg-${{ runner.os }}-
+
+      - name: Configure CMake
+        run: cmake --preset ${{ matrix.preset }} -DTB_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Run C++ tests (Linux + Lavapipe)
+        if: runner.os == 'Linux'
+        env:
+          TB_TEST_PREFER_CPU: "1"
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      - name: Run C++ tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TB_ALLOW_NO_GPU_SKIP: "1"
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  python-check:
+    name: Python syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile-check Python files
+        run: python3 -m py_compile blender_addon/*.py scripts/package_addon.py

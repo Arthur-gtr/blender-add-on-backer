@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "turbobake"
+version = "0.1.0"
+name = "TurboBake"
+tagline = "High-performance Vulkan GPU texture baker"
+maintainer = "TurboBake Team"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+platforms = ["windows-x64", "linux-x64"]
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]

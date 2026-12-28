@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VULKAN_SDK_VERSION: "1.3.296.0"
+  VCPKG_BASELINE: "44819aa2a6c10e56065e2b0330e7d6c89d1d2574"
+
+jobs:
+  build-native:
+    name: Build Release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            preset: linux-release
+            artifact_name: turbobake-linux-x64
+            lib_path: build/linux-release/core/libturbobake.so
+            vcpkg_cache: ~/.cache/vcpkg/archives
+          - os: windows-latest
+            preset: windows-release
+            artifact_name: turbobake-win-x64
+            lib_path: build/windows-release/core/turbobake.dll
+            vcpkg_cache: ~/AppData/Local/vcpkg/archives
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            glslc \
+            libvulkan-dev
+
+      - name: Cache Vulkan SDK (Windows)
+        if: runner.os == 'Windows'
+        id: cache-vulkan-sdk
+        uses: actions/cache@v4
+        with:
+          path: C:\VulkanSDK\${{ env.VULKAN_SDK_VERSION }}
+          key: vulkan-sdk-win-${{ env.VULKAN_SDK_VERSION }}
+
+      - name: Install Vulkan SDK (Windows)
+        if: runner.os == 'Windows' && steps.cache-vulkan-sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $url = "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/VulkanSDK-$env:VULKAN_SDK_VERSION-Installer.exe"
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait
+          Remove-Item $installer -Force
+
+      - name: Configure Vulkan SDK environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = "C:\VulkanSDK\$env:VULKAN_SDK_VERSION"
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup MSVC x64 (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup vcpkg
+        shell: bash
+        run: |
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && [ -d "$VCPKG_INSTALLATION_ROOT" ]; then
+            VCPKG_DIR="$VCPKG_INSTALLATION_ROOT"
+          else
+            VCPKG_DIR="$RUNNER_TEMP/vcpkg"
+            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_DIR"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              "$VCPKG_DIR/bootstrap-vcpkg.bat" -disableMetrics
+            else
+              "$VCPKG_DIR/bootstrap-vcpkg.sh" -disableMetrics
+            fi
+          fi
+          if ! git -C "$VCPKG_DIR" cat-file -e "${VCPKG_BASELINE}^{commit}" 2>/dev/null; then
+            git -C "$VCPKG_DIR" fetch origin master
+            if ! git -C "$VCPKG_DIR" cat-file -e "${VCPKG_BASELINE}^{commit}" 2>/dev/null; then
+              git -C "$VCPKG_DIR" fetch --unshallow origin || true
+            fi
+          fi
+          echo "VCPKG_ROOT=$VCPKG_DIR" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ matrix.vcpkg_cache }}
+          key: vcpkg-${{ runner.os }}-${{ matrix.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-${{ matrix.preset }}-
+            vcpkg-${{ runner.os }}-
+
+      - name: Configure & Build Release
+        run: |
+          cmake --preset ${{ matrix.preset }} -DTB_BUILD_TESTS=OFF -DVCPKG_MANIFEST_FEATURES=""
+          cmake --build --preset ${{ matrix.preset }}
+
+      - name: Upload native binary and SPIR-V shaders
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.lib_path }}
+            build/${{ matrix.preset }}/shaders/*.spv
+
+  package:
+    name: Package Blender Extension (.zip)
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: turbobake-linux-x64
+          path: artifacts/linux
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: turbobake-win-x64
+          path: artifacts/windows
+
+      - name: Assemble Blender Extension .zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            VERSION="dev"
+          fi
+          OUT_ZIP="dist/turbobake-${VERSION}.zip"
+          python3 scripts/package_addon.py \
+            --addon-dir blender_addon \
+            --shader-dir artifacts/linux/shaders \
+            --linux-lib artifacts/linux/core/libturbobake.so \
+            --windows-lib artifacts/windows/core/turbobake.dll \
+            --output "$OUT_ZIP"
+          unzip -l "$OUT_ZIP"
+          echo "RELEASE_ZIP=$OUT_ZIP" >> "$GITHUB_ENV"
+
+      - name: Upload packaged Blender Extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: turbobake-blender-extension
+          path: ${{ env.RELEASE_ZIP }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.RELEASE_ZIP }}
+          generate_release_notes: true

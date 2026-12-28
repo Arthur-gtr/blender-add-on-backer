@@ -1,0 +1,19 @@
+# Build & packaging outputs
+build/
+dist/
+vcpkg_installed/
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "turbobake",
+  "version-semver": "0.1.0",
+  "builtin-baseline": "44819aa2a6c10e56065e2b0330e7d6c89d1d2574",
+  "dependencies": [
+    "vulkan-headers",
+    "volk",
+    "vulkan-memory-allocator"
+  ],
+  "features": {
+    "tests": {
+      "description": "Build C++ unit and headless Vulkan compute tests",
+      "dependencies": [
+        "catch2"
+      ]
+    }
+  }
+}
