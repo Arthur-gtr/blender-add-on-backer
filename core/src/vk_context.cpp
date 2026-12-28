@@ -249,7 +249,7 @@ tb_result VkContext::init(const tb_init_desc& desc) {
     const VkResult inst_res = vkCreateInstance(&instance_ci, nullptr, &instance_);
     if (inst_res != VK_SUCCESS) {
         last_error_ = "vkCreateInstance failed (VkResult=" + std::to_string(inst_res) + ").";
-        return TB_ERR_VULKAN_INIT;
+        return (inst_res == VK_ERROR_INCOMPATIBLE_DRIVER) ? TB_ERR_NO_GPU : TB_ERR_VULKAN_INIT;
     }
 
     volkLoadInstance(instance_);
