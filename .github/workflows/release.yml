@@ -113,6 +113,10 @@ jobs:
           cmake --preset ${{ matrix.preset }} -DTB_BUILD_TESTS=OFF -DVCPKG_MANIFEST_FEATURES=""
           cmake --build --preset ${{ matrix.preset }}
 
+      - name: Inspect Windows DLL dependencies
+        if: runner.os == 'Windows'
+        run: dumpbin /dependents build/windows-release/core/turbobake.dll
+
       - name: Upload native binary and SPIR-V shaders
         uses: actions/upload-artifact@v4
         with:

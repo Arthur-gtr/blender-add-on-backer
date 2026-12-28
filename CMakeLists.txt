@@ -20,6 +20,10 @@ set(CMAKE_C_EXTENSIONS OFF)
 find_package(VulkanHeaders CONFIG REQUIRED)
 find_package(volk CONFIG REQUIRED)
 find_package(VulkanMemoryAllocator CONFIG REQUIRED)
+find_package(glm CONFIG REQUIRED)
+find_package(lodepng CONFIG REQUIRED)
+find_package(mikktspace CONFIG REQUIRED)
+find_package(tinyexr CONFIG REQUIRED)
 
 find_program(GLSLC_EXECUTABLE
     NAMES glslc

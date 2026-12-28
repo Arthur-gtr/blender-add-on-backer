@@ -6,7 +6,11 @@
   "dependencies": [
     "vulkan-headers",
     "volk",
-    "vulkan-memory-allocator"
+    "vulkan-memory-allocator",
+    "glm",
+    "lodepng",
+    "mikktspace",
+    "tinyexr"
   ],
   "features": {
     "tests": {

@@ -1,0 +1,664 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform TilePushConstants {
+    uint tile_x;
+    uint tile_y;
+    uint tile_w;
+    uint tile_h;
+} tile_pc;
+
+layout(std140, set = 0, binding = 9) uniform BakeUniforms {
+    uint width;
+    uint height;
+    uint samples_per_texel;
+    uint msaa_samples;
+
+    uint is_self_bake;
+    uint uv_node_count;
+    uint scene_node_count;
+    uint map_type; // 0=AO, 1=Normal, 2=Curvature, 3=MaterialID, 4=ChannelPack, 5=Height
+
+    uint normal_flip_y;
+    uint match_by_group;
+    uint skew_width;
+    uint skew_height;
+
+    uint offset_width;
+    uint offset_height;
+    uint channel_r;
+    uint channel_g;
+
+    uint channel_b;
+    uint channel_a;
+    uint channel_invert_mask;
+    uint _pad0;
+
+    float max_distance;
+    float ray_bias;
+    float cage_extrusion;
+    float max_ray_distance;
+
+    float curvature_radius;
+    float curvature_strength;
+    float _pad1;
+    float _pad2;
+} ubo;
+
+struct BvhNode {
+    vec4 min_left;  // xyz = aabb_min, w = uint bits left_or_first
+    vec4 max_count; // xyz = aabb_max, w = uint bits tri_count (0 = internal)
+};
+
+struct LowPolyTri {
+    vec4 uv0_uv1;       // xy = uv0, zw = uv1
+    vec4 uv2_group_pad; // xy = uv2, z = uint bits group_id
+    vec4 p0;            // xyz = p0, w = self mat R
+    vec4 p1;            // xyz = p1, w = self mat G
+    vec4 p2;            // xyz = p2, w = self mat B
+    vec4 n0;
+    vec4 n1;
+    vec4 n2;
+    vec4 cage_n0;
+    vec4 cage_n1;
+    vec4 cage_n2;
+    vec4 t0;            // xyz = tangent, w = sign
+    vec4 t1;
+    vec4 t2;
+};
+
+struct SceneTri {
+    vec4 v0;            // xyz = v0, w = uint bits group_id
+    vec4 e1;
+    vec4 e2;
+};
+
+struct SceneTriNormals {
+    vec4 n0;            // xyz = n0, w = mat R
+    vec4 n1;            // xyz = n1, w = mat G
+    vec4 n2;            // xyz = n2, w = mat B
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer UvBvhBuffer {
+    BvhNode uv_nodes[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer LowPolyTriBuffer {
+    LowPolyTri low_tris[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer SceneBvhBuffer {
+    BvhNode scene_nodes[];
+};
+
+layout(std430, set = 0, binding = 3) readonly buffer SceneTriBuffer {
+    SceneTri scene_tris[];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer SceneTriNormalsBuffer {
+    SceneTriNormals scene_normals[];
+};
+
+layout(std430, set = 0, binding = 5) writeonly buffer OutputPixelBuffer {
+    vec4 out_pixels[];
+};
+
+layout(std430, set = 0, binding = 6) writeonly buffer ValidMaskBuffer {
+    uint valid_mask[];
+};
+
+layout(std430, set = 0, binding = 7) readonly buffer SkewMapBuffer {
+    float skew_data[];
+};
+
+layout(std430, set = 0, binding = 8) readonly buffer OffsetMapBuffer {
+    float offset_data[];
+};
+
+const float PI = 3.14159265358979323846;
+
+uint pcg_hash(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+vec2 msaa_offset(uint idx, uint count) {
+    if (count <= 1u) {
+        return vec2(0.5, 0.5);
+    }
+    if (count == 4u) {
+        const vec2 rgss[4] = vec2[4](
+            vec2(0.375, 0.125),
+            vec2(0.875, 0.375),
+            vec2(0.125, 0.625),
+            vec2(0.625, 0.875)
+        );
+        return rgss[idx & 3u];
+    }
+    float fi = float(idx + 1u);
+    return fract(vec2(0.5) + fi * vec2(0.7548776662466927, 0.5698402909980532));
+}
+
+float sample_skew_bilinear(vec2 uv) {
+    float fx = clamp(uv.x, 0.0, 1.0) * float(ubo.skew_width) - 0.5;
+    float fy = clamp(uv.y, 0.0, 1.0) * float(ubo.skew_height) - 0.5;
+    int x0 = clamp(int(floor(fx)), 0, int(ubo.skew_width) - 1);
+    int y0 = clamp(int(floor(fy)), 0, int(ubo.skew_height) - 1);
+    int x1 = min(x0 + 1, int(ubo.skew_width) - 1);
+    int y1 = min(y0 + 1, int(ubo.skew_height) - 1);
+    float tx = clamp(fx - float(x0), 0.0, 1.0);
+    float ty = clamp(fy - float(y0), 0.0, 1.0);
+
+    float c00 = skew_data[uint(y0) * ubo.skew_width + uint(x0)];
+    float c10 = skew_data[uint(y0) * ubo.skew_width + uint(x1)];
+    float c01 = skew_data[uint(y1) * ubo.skew_width + uint(x0)];
+    float c11 = skew_data[uint(y1) * ubo.skew_width + uint(x1)];
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+float sample_offset_bilinear(vec2 uv) {
+    float fx = clamp(uv.x, 0.0, 1.0) * float(ubo.offset_width) - 0.5;
+    float fy = clamp(uv.y, 0.0, 1.0) * float(ubo.offset_height) - 0.5;
+    int x0 = clamp(int(floor(fx)), 0, int(ubo.offset_width) - 1);
+    int y0 = clamp(int(floor(fy)), 0, int(ubo.offset_height) - 1);
+    int x1 = min(x0 + 1, int(ubo.offset_width) - 1);
+    int y1 = min(y0 + 1, int(ubo.offset_height) - 1);
+    float tx = clamp(fx - float(x0), 0.0, 1.0);
+    float ty = clamp(fy - float(y0), 0.0, 1.0);
+
+    float c00 = offset_data[uint(y0) * ubo.offset_width + uint(x0)];
+    float c10 = offset_data[uint(y0) * ubo.offset_width + uint(x1)];
+    float c01 = offset_data[uint(y1) * ubo.offset_width + uint(x0)];
+    float c11 = offset_data[uint(y1) * ubo.offset_width + uint(x1)];
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+bool point_in_uv_triangle(vec2 uv, vec2 a, vec2 b, vec2 c, out vec3 bary) {
+    vec2 v0 = b - a;
+    vec2 v1 = c - a;
+    vec2 v2 = uv - a;
+    float denom = v0.x * v1.y - v0.y * v1.x;
+    if (abs(denom) < 1e-12) {
+        bary = vec3(0.0);
+        return false;
+    }
+    float inv_denom = 1.0 / denom;
+    float w1 = (v2.x * v1.y - v2.y * v1.x) * inv_denom;
+    float w2 = (v0.x * v2.y - v0.y * v2.x) * inv_denom;
+    float w0 = 1.0 - w1 - w2;
+
+    const float eps = -1e-5;
+    if (w0 >= eps && w1 >= eps && w2 >= eps) {
+        bary = clamp(vec3(w0, w1, w2), 0.0, 1.0);
+        float sum = bary.x + bary.y + bary.z;
+        if (sum > 0.0) {
+            bary /= sum;
+        }
+        return true;
+    }
+    bary = vec3(0.0);
+    return false;
+}
+
+bool lookup_low_poly_uv(
+    vec2 uv,
+    out vec3 out_pos,
+    out vec3 out_normal,
+    out vec3 out_cage_normal,
+    out vec4 out_tangent,
+    out uint out_group_id,
+    out vec3 out_self_color
+) {
+    out_pos = vec3(0.0);
+    out_normal = vec3(0.0, 0.0, 1.0);
+    out_cage_normal = vec3(0.0, 0.0, 1.0);
+    out_tangent = vec4(1.0, 0.0, 0.0, 1.0);
+    out_group_id = 0u;
+    out_self_color = vec3(0.5);
+
+    if (ubo.uv_node_count == 0u) {
+        return false;
+    }
+
+    uint stack[64];
+    int sp = 0;
+    stack[sp++] = 0u;
+
+    while (sp > 0) {
+        uint node_idx = stack[--sp];
+        BvhNode node = uv_nodes[node_idx];
+
+        if (uv.x < node.min_left.x - 1e-5 || uv.x > node.max_count.x + 1e-5 ||
+            uv.y < node.min_left.y - 1e-5 || uv.y > node.max_count.y + 1e-5) {
+            continue;
+        }
+
+        uint tri_count = floatBitsToUint(node.max_count.w);
+        uint left_or_first = floatBitsToUint(node.min_left.w);
+
+        if (tri_count > 0u) {
+            for (uint i = 0u; i < tri_count; ++i) {
+                LowPolyTri tri = low_tris[left_or_first + i];
+                vec3 bary;
+                if (point_in_uv_triangle(uv, tri.uv0_uv1.xy, tri.uv0_uv1.zw, tri.uv2_group_pad.xy, bary)) {
+                    out_pos = tri.p0.xyz * bary.x + tri.p1.xyz * bary.y + tri.p2.xyz * bary.z;
+
+                    vec3 n = tri.n0.xyz * bary.x + tri.n1.xyz * bary.y + tri.n2.xyz * bary.z;
+                    float len = length(n);
+                    if (len > 1e-6) {
+                        out_normal = n / len;
+                    } else {
+                        vec3 gn = cross(tri.p1.xyz - tri.p0.xyz, tri.p2.xyz - tri.p0.xyz);
+                        float glen = length(gn);
+                        out_normal = (glen > 1e-6) ? (gn / glen) : vec3(0.0, 0.0, 1.0);
+                    }
+
+                    vec3 cn = tri.cage_n0.xyz * bary.x + tri.cage_n1.xyz * bary.y + tri.cage_n2.xyz * bary.z;
+                    float clen = length(cn);
+                    out_cage_normal = (clen > 1e-6) ? (cn / clen) : out_normal;
+
+                    vec3 t = tri.t0.xyz * bary.x + tri.t1.xyz * bary.y + tri.t2.xyz * bary.z;
+                    float t_sign = (tri.t0.w * bary.x + tri.t1.w * bary.y + tri.t2.w * bary.z) >= 0.0 ? 1.0 : -1.0;
+                    out_tangent = vec4(t, t_sign);
+
+                    out_group_id = floatBitsToUint(tri.uv2_group_pad.z);
+                    out_self_color = vec3(tri.p0.w, tri.p1.w, tri.p2.w);
+                    return true;
+                }
+            }
+        } else if (sp + 2 <= 64) {
+            stack[sp++] = left_or_first + 1u;
+            stack[sp++] = left_or_first;
+        }
+    }
+
+    return false;
+}
+
+vec3 safe_inv_dir(vec3 dir) {
+    return vec3(
+        abs(dir.x) > 1e-8 ? 1.0 / dir.x : (dir.x >= 0.0 ? 1e8 : -1e8),
+        abs(dir.y) > 1e-8 ? 1.0 / dir.y : (dir.y >= 0.0 ? 1e8 : -1e8),
+        abs(dir.z) > 1e-8 ? 1.0 / dir.z : (dir.z >= 0.0 ? 1e8 : -1e8)
+    );
+}
+
+bool intersect_aabb(vec3 orig, vec3 inv_dir, vec3 bmin, vec3 bmax, float t_min, float t_max) {
+    vec3 t0 = (bmin - orig) * inv_dir;
+    vec3 t1 = (bmax - orig) * inv_dir;
+    vec3 tsmall = min(t0, t1);
+    vec3 tbig = max(t0, t1);
+    float tmin = max(t_min, max(tsmall.x, max(tsmall.y, tsmall.z)));
+    float tmax = min(t_max, min(tbig.x, min(tbig.y, tbig.z)));
+    return tmax >= tmin;
+}
+
+bool intersect_triangle(vec3 orig, vec3 dir, SceneTri tri, float t_min, float t_max, out float out_t, out vec2 out_uv) {
+    vec3 h = cross(dir, tri.e2.xyz);
+    float a = dot(tri.e1.xyz, h);
+    if (abs(a) < 1e-8) {
+        return false;
+    }
+    float f = 1.0 / a;
+    vec3 s = orig - tri.v0.xyz;
+    float u = f * dot(s, h);
+    if (u < 0.0 || u > 1.0) {
+        return false;
+    }
+    vec3 q = cross(s, tri.e1.xyz);
+    float v = f * dot(dir, q);
+    if (v < 0.0 || u + v > 1.0) {
+        return false;
+    }
+    float t = f * dot(tri.e2.xyz, q);
+    if (t >= t_min && t <= t_max) {
+        out_t = t;
+        out_uv = vec2(u, v);
+        return true;
+    }
+    return false;
+}
+
+bool trace_any_hit(vec3 orig, vec3 dir, float t_min, float t_max) {
+    if (ubo.scene_node_count == 0u) {
+        return false;
+    }
+
+    vec3 inv_dir = safe_inv_dir(dir);
+    uint stack[64];
+    int sp = 0;
+    stack[sp++] = 0u;
+
+    while (sp > 0) {
+        uint node_idx = stack[--sp];
+        BvhNode node = scene_nodes[node_idx];
+
+        if (!intersect_aabb(orig, inv_dir, node.min_left.xyz, node.max_count.xyz, t_min, t_max)) {
+            continue;
+        }
+
+        uint tri_count = floatBitsToUint(node.max_count.w);
+        uint left_or_first = floatBitsToUint(node.min_left.w);
+
+        if (tri_count > 0u) {
+            for (uint i = 0u; i < tri_count; ++i) {
+                float hit_t;
+                vec2 hit_uv;
+                if (intersect_triangle(orig, dir, scene_tris[left_or_first + i], t_min, t_max, hit_t, hit_uv)) {
+                    return true;
+                }
+            }
+        } else if (sp + 2 <= 64) {
+            stack[sp++] = left_or_first + 1u;
+            stack[sp++] = left_or_first;
+        }
+    }
+    return false;
+}
+
+bool trace_closest_hit(
+    vec3 orig,
+    vec3 dir,
+    float t_min,
+    float t_max,
+    uint filter_group,
+    uint use_group_filter,
+    out vec3 hit_pos,
+    out vec3 hit_normal,
+    out vec3 hit_color
+) {
+    hit_pos = vec3(0.0);
+    hit_normal = vec3(0.0, 0.0, 1.0);
+    hit_color = vec3(0.5);
+    if (ubo.scene_node_count == 0u) {
+        return false;
+    }
+
+    vec3 inv_dir = safe_inv_dir(dir);
+    uint stack[64];
+    int sp = 0;
+    stack[sp++] = 0u;
+
+    float closest_t = t_max;
+    bool found_hit = false;
+    vec3 best_n = vec3(0.0, 0.0, 1.0);
+    vec3 best_c = vec3(0.5);
+
+    while (sp > 0) {
+        uint node_idx = stack[--sp];
+        BvhNode node = scene_nodes[node_idx];
+
+        if (!intersect_aabb(orig, inv_dir, node.min_left.xyz, node.max_count.xyz, t_min, closest_t)) {
+            continue;
+        }
+
+        uint tri_count = floatBitsToUint(node.max_count.w);
+        uint left_or_first = floatBitsToUint(node.min_left.w);
+
+        if (tri_count > 0u) {
+            for (uint i = 0u; i < tri_count; ++i) {
+                SceneTri tri = scene_tris[left_or_first + i];
+                if (use_group_filter != 0u && floatBitsToUint(tri.v0.w) != filter_group) {
+                    continue;
+                }
+                float hit_t;
+                vec2 hit_uv;
+                if (intersect_triangle(orig, dir, tri, t_min, closest_t, hit_t, hit_uv)) {
+                    closest_t = hit_t;
+                    // Read SceneTriNormals inside the hit branch (Lavapipe gallivm safe)
+                    SceneTriNormals sn = scene_normals[left_or_first + i];
+                    float w0 = 1.0 - hit_uv.x - hit_uv.y;
+                    best_n = sn.n0.xyz * w0 + sn.n1.xyz * hit_uv.x + sn.n2.xyz * hit_uv.y;
+                    best_c = vec3(sn.n0.w, sn.n1.w, sn.n2.w);
+                    found_hit = true;
+                }
+            }
+        } else if (sp + 2 <= 64) {
+            stack[sp++] = left_or_first + 1u;
+            stack[sp++] = left_or_first;
+        }
+    }
+
+    if (!found_hit) {
+        return false;
+    }
+
+    hit_pos = orig + dir * closest_t;
+    float len = length(best_n);
+    hit_normal = (len > 1e-6) ? (best_n / len) : vec3(0.0, 0.0, 1.0);
+    hit_color = best_c;
+    return true;
+}
+
+void build_onb(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float c = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+    b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sample_cosine_hemisphere(vec2 u) {
+    float r = sqrt(clamp(u.x, 0.0, 1.0));
+    float phi = 2.0 * PI * u.y;
+    return vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u.x)));
+}
+
+float compute_ao(vec3 shade_pos, vec3 shade_normal, uint px, uint py, uint m, uint spp) {
+    vec3 tangent;
+    vec3 bitangent;
+    build_onb(shade_normal, tangent, bitangent);
+
+    uint h0 = pcg_hash(px * 1973u ^ py * 9277u ^ (m + 1u) * 26699u);
+    uint h1 = pcg_hash(h0 ^ 0x9E3779B9u);
+    vec2 jitter = vec2(float(h0) * (1.0 / 4294967296.0), float(h1) * (1.0 / 4294967296.0));
+
+    vec3 ray_orig = shade_pos + shade_normal * ubo.ray_bias;
+    float unoccluded = 0.0;
+
+    for (uint s = 0u; s < spp; ++s) {
+        float fs = float(s + 1u);
+        vec2 xi = fract(jitter + fs * vec2(0.7548776662466927, 0.5698402909980532));
+        vec3 local_dir = sample_cosine_hemisphere(xi);
+        vec3 world_dir = normalize(
+            tangent * local_dir.x + bitangent * local_dir.y + shade_normal * local_dir.z
+        );
+
+        if (!trace_any_hit(ray_orig, world_dir, 0.0, ubo.max_distance)) {
+            unoccluded += 1.0;
+        }
+    }
+    return unoccluded / float(spp);
+}
+
+float compute_curvature(vec3 shade_pos, vec3 shade_normal, uint group_id) {
+    vec3 tangent;
+    vec3 bitangent;
+    build_onb(shade_normal, tangent, bitangent);
+
+    float r = max(ubo.curvature_radius, 1e-5);
+    uint group_filter = (ubo.is_self_bake == 0u) ? ubo.match_by_group : 0u;
+    float curv_sum = 0.0;
+    uint probe_hits = 0u;
+
+    const uint kProbes = 8u;
+    for (uint k = 0u; k < kProbes; ++k) {
+        float angle = (float(k) + 0.5) * (2.0 * PI / float(kProbes));
+        vec3 dir_k = cos(angle) * tangent + sin(angle) * bitangent;
+        vec3 probe_orig = shade_pos + dir_k * r + shade_normal * r;
+        vec3 hp;
+        vec3 hn;
+        vec3 hc;
+        if (trace_closest_hit(probe_orig, -shade_normal, 0.0, 2.5 * r, group_id, group_filter, hp, hn, hc)) {
+            if (dot(hn, shade_normal) < 0.0) {
+                hn = -hn;
+            }
+            curv_sum += dot(hn - shade_normal, dir_k);
+            probe_hits += 1u;
+        }
+    }
+
+    float c = (probe_hits > 0u) ? (curv_sum / float(probe_hits)) : 0.0;
+    return clamp(0.5 + 0.5 * tanh(c * ubo.curvature_strength), 0.0, 1.0);
+}
+
+float eval_channel(uint src, float ao, float curv, float height_val, vec3 mat_color) {
+    if (src == 0u) return 0.0;
+    if (src == 1u) return 1.0;
+    if (src == 2u) return ao;
+    if (src == 3u) return curv;
+    if (src == 4u) return height_val;
+    if (src == 5u) return mat_color.r;
+    if (src == 6u) return mat_color.g;
+    if (src == 7u) return mat_color.b;
+    return 0.0;
+}
+
+void main() {
+    if (gl_GlobalInvocationID.x >= tile_pc.tile_w || gl_GlobalInvocationID.y >= tile_pc.tile_h) {
+        return;
+    }
+
+    uint px = tile_pc.tile_x + gl_GlobalInvocationID.x;
+    uint py = tile_pc.tile_y + gl_GlobalInvocationID.y;
+    if (px >= ubo.width || py >= ubo.height) {
+        return;
+    }
+
+    uint pixel_idx = py * ubo.width + px;
+    uint msaa = max(1u, ubo.msaa_samples);
+    uint spp = max(1u, ubo.samples_per_texel);
+
+    vec4 accum_rgba = vec4(0.0);
+    uint valid_count = 0u;
+
+    for (uint m = 0u; m < msaa; ++m) {
+        vec2 offset = msaa_offset(m, msaa);
+        vec2 uv = (vec2(float(px), float(py)) + offset) / vec2(float(ubo.width), float(ubo.height));
+
+        vec3 p_low;
+        vec3 n_low;
+        vec3 cage_n;
+        vec4 tang_low;
+        uint group_id;
+        vec3 self_color;
+        if (!lookup_low_poly_uv(uv, p_low, n_low, cage_n, tang_low, group_id, self_color)) {
+            continue;
+        }
+
+        // Paint Skew: 0.0 = smooth cage normal, 1.0 = orthogonal low-poly normal
+        float skew = (ubo.skew_width > 0u && ubo.skew_height > 0u)
+                         ? clamp(sample_skew_bilinear(uv), 0.0, 1.0)
+                         : 0.0;
+        vec3 proj_n = mix(cage_n, n_low, skew);
+        float pn_len = length(proj_n);
+        proj_n = (pn_len > 1e-6) ? (proj_n / pn_len) : n_low;
+
+        // Paint Offset: 0.5 = 1.0x cage_extrusion, 0.0 = 0x, 1.0 = 2.0x
+        float offset_mul = (ubo.offset_width > 0u && ubo.offset_height > 0u)
+                               ? (2.0 * clamp(sample_offset_bilinear(uv), 0.0, 1.0))
+                               : 1.0;
+        float local_ext = ubo.cage_extrusion * offset_mul;
+
+        vec3 shade_pos = p_low;
+        vec3 shade_normal = n_low;
+        vec3 shade_color = self_color;
+        float height_val = 0.5;
+
+        if (ubo.is_self_bake == 0u) {
+            vec3 proj_orig = p_low + proj_n * local_ext;
+            float proj_max = local_ext + ubo.max_ray_distance;
+            vec3 hp;
+            vec3 hn;
+            vec3 hc;
+            bool hit = trace_closest_hit(proj_orig, -proj_n, 0.0, proj_max, group_id, ubo.match_by_group, hp, hn, hc);
+            if (!hit && local_ext > 0.0) {
+                hit = trace_closest_hit(p_low, proj_n, 0.0, local_ext, group_id, ubo.match_by_group, hp, hn, hc);
+            }
+            if (hit) {
+                shade_pos = hp;
+                shade_normal = (dot(hn, n_low) < 0.0) ? -hn : hn;
+                shade_color = hc;
+                float signed_h = dot(hp - p_low, proj_n);
+                float h_scale = max(ubo.cage_extrusion, 1e-4);
+                height_val = clamp(0.5 + 0.5 * (signed_h / h_scale), 0.0, 1.0);
+            }
+        }
+
+        if (ubo.map_type == 0u) {
+            float ao = compute_ao(shade_pos, shade_normal, px, py, m, spp);
+            accum_rgba += vec4(ao, ao, ao, 1.0);
+        } else if (ubo.map_type == 1u) {
+            vec3 t_ortho = tang_low.xyz - n_low * dot(n_low, tang_low.xyz);
+            float t_len = length(t_ortho);
+            vec3 T;
+            vec3 B;
+            if (t_len > 1e-6) {
+                T = t_ortho / t_len;
+                B = tang_low.w * cross(n_low, T);
+            } else {
+                build_onb(n_low, T, B);
+            }
+
+            float tx = dot(shade_normal, T);
+            float ty = dot(shade_normal, B);
+            float tz = dot(shade_normal, n_low);
+            if (ubo.normal_flip_y != 0u) {
+                ty = -ty;
+            }
+            vec3 n_ts = vec3(tx, ty, tz);
+            float nlen = length(n_ts);
+            n_ts = (nlen > 1e-6) ? (n_ts / nlen) : vec3(0.0, 0.0, 1.0);
+            accum_rgba += vec4(n_ts, 1.0);
+        } else if (ubo.map_type == 2u) {
+            float curv = compute_curvature(shade_pos, shade_normal, group_id);
+            accum_rgba += vec4(curv, curv, curv, 1.0);
+        } else if (ubo.map_type == 3u) {
+            accum_rgba += vec4(shade_color, 1.0);
+        } else if (ubo.map_type == 4u) {
+            bool need_ao = (ubo.channel_r == 2u || ubo.channel_g == 2u ||
+                            ubo.channel_b == 2u || ubo.channel_a == 2u);
+            bool need_curv = (ubo.channel_r == 3u || ubo.channel_g == 3u ||
+                              ubo.channel_b == 3u || ubo.channel_a == 3u);
+            float ao = need_ao ? compute_ao(shade_pos, shade_normal, px, py, m, spp) : 0.0;
+            float curv = need_curv ? compute_curvature(shade_pos, shade_normal, group_id) : 0.5;
+
+            vec4 packed = vec4(
+                eval_channel(ubo.channel_r, ao, curv, height_val, shade_color),
+                eval_channel(ubo.channel_g, ao, curv, height_val, shade_color),
+                eval_channel(ubo.channel_b, ao, curv, height_val, shade_color),
+                eval_channel(ubo.channel_a, ao, curv, height_val, shade_color)
+            );
+            if ((ubo.channel_invert_mask & 1u) != 0u) packed.r = 1.0 - packed.r;
+            if ((ubo.channel_invert_mask & 2u) != 0u) packed.g = 1.0 - packed.g;
+            if ((ubo.channel_invert_mask & 4u) != 0u) packed.b = 1.0 - packed.b;
+            if ((ubo.channel_invert_mask & 8u) != 0u) packed.a = 1.0 - packed.a;
+            accum_rgba += packed;
+        } else {
+            // Standalone Height Map
+            accum_rgba += vec4(height_val, height_val, height_val, 1.0);
+        }
+
+        valid_count += 1u;
+    }
+
+    if (valid_count > 0u) {
+        if (ubo.map_type == 1u) {
+            float nlen = length(accum_rgba.xyz);
+            vec3 n_avg = (nlen > 1e-6) ? (accum_rgba.xyz / nlen) : vec3(0.0, 0.0, 1.0);
+            out_pixels[pixel_idx] = vec4(n_avg * 0.5 + 0.5, 1.0);
+        } else {
+            out_pixels[pixel_idx] = accum_rgba / float(valid_count);
+        }
+        valid_mask[pixel_idx] = 1u;
+    } else {
+        if (ubo.map_type == 1u) {
+            out_pixels[pixel_idx] = vec4(0.5, 0.5, 1.0, 0.0);
+        } else {
+            out_pixels[pixel_idx] = vec4(0.0, 0.0, 0.0, 0.0);
+        }
+        valid_mask[pixel_idx] = 0u;
+    }
+}

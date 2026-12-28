@@ -1,5 +1,9 @@
 set(TB_SHADER_SOURCES
     test_gradient.comp
+    bake_maps.comp
+    jfa_init.comp
+    jfa_step.comp
+    jfa_resolve.comp
 )
 
 set(TB_SHADER_OUTPUTS)

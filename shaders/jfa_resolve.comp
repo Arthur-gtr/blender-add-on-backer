@@ -1,0 +1,51 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    uint max_pad_dist_sq;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer ValidMaskBuffer {
+    uint valid_mask[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer SeedInBuffer {
+    ivec2 seeds_in[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer BakePixelsBuffer {
+    vec4 bake_pixels[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer FinalPixelsBuffer {
+    vec4 final_pixels[];
+};
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    uint idx = gid.y * pc.width + gid.x;
+    if (valid_mask[idx] != 0u) {
+        final_pixels[idx] = bake_pixels[idx];
+        return;
+    }
+
+    ivec2 seed = seeds_in[idx];
+    if (seed.x >= 0 && seed.y >= 0) {
+        ivec2 diff = ivec2(gid) - seed;
+        uint dist_sq = uint(diff.x * diff.x + diff.y * diff.y);
+        if (pc.max_pad_dist_sq == 0u || dist_sq <= pc.max_pad_dist_sq) {
+            uint seed_idx = uint(seed.y) * pc.width + uint(seed.x);
+            final_pixels[idx] = bake_pixels[seed_idx];
+            return;
+        }
+    }
+
+    final_pixels[idx] = vec4(0.0, 0.0, 0.0, 0.0);
+}

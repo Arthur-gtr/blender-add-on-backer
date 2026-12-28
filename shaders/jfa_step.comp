@@ -1,0 +1,52 @@
+#version 460
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    int step_size;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer SeedInBuffer {
+    ivec2 seeds_in[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer SeedOutBuffer {
+    ivec2 seeds_out[];
+};
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+
+    ivec2 pos = ivec2(gid);
+    ivec2 best_seed = ivec2(-1, -1);
+    float best_dist_sq = 1e30;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        int ny = pos.y + dy * pc.step_size;
+        if (ny < 0 || ny >= int(pc.height)) {
+            continue;
+        }
+        for (int dx = -1; dx <= 1; ++dx) {
+            int nx = pos.x + dx * pc.step_size;
+            if (nx < 0 || nx >= int(pc.width)) {
+                continue;
+            }
+            ivec2 candidate = seeds_in[uint(ny) * pc.width + uint(nx)];
+            if (candidate.x >= 0) {
+                vec2 diff = vec2(pos - candidate);
+                float dist_sq = dot(diff, diff);
+                if (dist_sq < best_dist_sq) {
+                    best_dist_sq = dist_sq;
+                    best_seed = candidate;
+                }
+            }
+        }
+    }
+
+    seeds_out[gid.y * pc.width + gid.x] = best_seed;
+}

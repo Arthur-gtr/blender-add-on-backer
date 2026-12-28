@@ -1,6 +1,8 @@
 # Build & packaging outputs
 build/
 dist/
+samples/
+demo/
 vcpkg_installed/
 compile_commands.json
 

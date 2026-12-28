@@ -47,7 +47,7 @@
     },
     {
       "name": "windows-debug",
-      "displayName": "Windows Debug (Ninja + MSVC + vcpkg)",
+      "displayName": "Windows Debug (Ninja + MSVC + vcpkg static-md)",
       "inherits": "base",
       "condition": {
         "type": "equals",
@@ -60,12 +60,13 @@
       },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "TB_BUILD_TESTS": "ON"
+        "TB_BUILD_TESTS": "ON",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md"
       }
     },
     {
       "name": "windows-release",
-      "displayName": "Windows Release (Ninja + MSVC + vcpkg)",
+      "displayName": "Windows Release (Ninja + MSVC + vcpkg static-md)",
       "inherits": "base",
       "condition": {
         "type": "equals",
@@ -78,7 +79,8 @@
       },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "TB_BUILD_TESTS": "ON"
+        "TB_BUILD_TESTS": "ON",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md"
       }
     }
   ],
