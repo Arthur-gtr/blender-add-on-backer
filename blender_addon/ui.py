@@ -668,26 +668,44 @@ def _poll_bake_timer() -> Optional[float]:
     # Current task finished
     if status.state == native.TB_JOB_COMPLETED and not batch.cancelled:
         try:
-            pixels = job.get_pixels()
-            img = bpy.data.images.get(task.image_name)
-            if img is not None and (img.size[0] != job.width or img.size[1] != job.height):
-                bpy.data.images.remove(img)
-                img = None
-            if img is None:
-                img = bpy.data.images.new(
-                    name=task.image_name,
-                    width=job.width,
-                    height=job.height,
-                    alpha=True,
-                    float_buffer=True,
-                )
-            img.colorspace_settings.name = (
+            colorspace = (
                 "sRGB" if task.map_type == native.TB_MAP_MATERIAL_ID else "Non-Color"
             )
-            img.pixels.foreach_set(pixels.ravel())
-            img.update()
-            if task.output_path:
-                img.filepath_raw = task.output_path
+            if task.output_path and os.path.isfile(task.output_path):
+                img = bpy.data.images.get(task.image_name)
+                if img is not None and img.source != "FILE":
+                    bpy.data.images.remove(img)
+                    img = None
+                if img is None:
+                    img = bpy.data.images.load(task.output_path, check_existing=False)
+                    img.name = task.image_name
+                else:
+                    img.filepath = task.output_path
+                    img.reload()
+                img.colorspace_settings.name = colorspace
+                img.update()
+            else:
+                pixels = job.get_pixels()
+                img = bpy.data.images.get(task.image_name)
+                if img is not None and (
+                    img.size[0] != job.width
+                    or img.size[1] != job.height
+                    or img.source != "GENERATED"
+                ):
+                    bpy.data.images.remove(img)
+                    img = None
+                if img is None:
+                    img = bpy.data.images.new(
+                        name=task.image_name,
+                        width=job.width,
+                        height=job.height,
+                        alpha=True,
+                        float_buffer=True,
+                    )
+                img.colorspace_settings.name = colorspace
+                img.pixels.foreach_set(pixels.ravel())
+                img.pack()
+                img.update()
             batch.baked_images[task.map_type] = img
         except Exception as exc:
             if props is not None:
